@@ -1,5 +1,21 @@
 import './style.css';
 import { computeRemaining } from './calc.js';
+import {
+    encodeState,
+    parseState,
+    cycleLabel,
+    rateFromErApi,
+    rateFromEcb,
+} from './state.js';
+import {
+    formatDateForDisplay,
+    parseQuoteValue,
+    prepareDateInputsForExport,
+    prepareNumberInputsForExport,
+    drawExportShadow,
+    prepareQuoteSectionForExport,
+    prepareSelectInputsForExport,
+} from './export-patches.js';
 
 // Firefox 检测：为 html 添加标识类，供 CSS 针对性处理原生控件差异
 if (typeof navigator !== 'undefined' && /firefox/i.test(navigator.userAgent)) {
@@ -25,6 +41,23 @@ const SHARE_IMAGE_MAX_PIXEL_RATIO = 4;
 // 股眼几乎看不出 3x 与 4x 的区别
 const SHARE_IMAGE_LOW_END_MAX_PIXEL_RATIO = 3;
 const SHARE_IMAGE_MIN_WIDTH = 1440;
+
+// 输入留存 30 天。此前是 0.5 小时：隔天回来价格/日期/汇率全空，等于每次重新录入。
+// 键升到 v2 是为了不把旧结构（没有 rateMeta 等字段）带进来；旧键仍读一次做迁移。
+const INPUTS_KEY = 'vps_inputs_v2';
+const LEGACY_INPUTS_KEY = 'vps_inputs';
+const INPUTS_TTL_HOURS = 30 * 24;
+
+// 汇率源：主源覆盖全部币种（含 TWD）；ECB 作备份，日期是「上一个欧洲工作日」且不含 TWD。
+const RATE_API_ECB = (base) => `https://api.frankfurter.dev/v1/latest?base=CNY&symbols=${base}`;
+const RATE_SOURCE_LABEL = { 'er-api': 'er-api', ecb: 'ECB' };
+const RATE_SOURCE_HOST = {
+    'er-api': 'open.er-api.com',
+    ecb: 'api.frankfurter.dev',
+};
+const RATE_FETCH_TIMEOUT_MS = 8000;
+const CYCLE_VALUES = [30, 90, 180, 365, 730, 1095];
+
 let htmlToImageModulePromise = null;
 let generatedImageUrl = '';
 // 当前生成的图片字节：上传分享时直接复用，不用再从 blob URL 取一遍
@@ -64,7 +97,8 @@ const els = {
     themeToggle: document.getElementById('themeToggle'),
     themeToggleKnob: document.getElementById('themeToggleKnob'),
     copyLinkBtn: document.getElementById('copyLinkBtn'),
-    copyMdBtn: document.getElementById('copyMdBtn')
+    copyMdBtn: document.getElementById('copyMdBtn'),
+    rateSourceLink: document.getElementById('rateSourceLink')
 };
 
 let rateLimitTimer = null;
@@ -79,6 +113,10 @@ let rateIsManual = false;
 // 否则 KRW（1 CNY ≈ 195）这类币种会被 toFixed(4) 吃掉约 0.5% 精度。
 let apiRate = 0;
 let apiRateBase = '';
+// 当前汇率的取数日与来源（{ date, source }）：卡片与复制文案要能自证「用的是哪天的汇率」。
+let rateMeta = null;
+// 只有用户真正动过表单才写 hash，避免一进站 URL 就被塞满默认值。
+let hashArmed = false;
 // calculate() 的结构化结果：copyResult 从这里取数，不再解析 DOM 文本
 // （空汇率时 DOM 里是「请填写汇率」，老实现会把这句话原样复制进 Markdown）
 let lastCalc = null;
@@ -87,6 +125,8 @@ window.addEventListener('DOMContentLoaded', () => {
     try {
         initTheme();
         loadInputsFromCookie();
+        // hash 优先于本地留存：链接是别人发来的「一份参数」，不能被我的旧输入覆盖
+        applyHashState();
         initQuoteFields();
         initDates();
         syncDateDisplay(els.dueDate);
@@ -125,6 +165,10 @@ function hideAppLoader() {
 function setupEventListeners() {
     const debouncedSave = debounce(saveInputsToCookie, 500);
 
+    // 首次真正操作表单后才接管 URL：静默打开首页不该被写上一串默认参数
+    document.addEventListener('input', () => { hashArmed = true; }, { once: true, capture: true });
+    document.addEventListener('change', () => { hashArmed = true; }, { once: true, capture: true });
+
     // 无 action 的 form：在输入框按 Enter 会触发隐式提交，整页 GET 重载并丢失
     // 溢出状态/焦点/滚动位置。这里不需要表单语义，拦掉默认提交即可。
     if (els.calcForm) {
@@ -137,6 +181,9 @@ function setupEventListeners() {
         if (el === els.customRate) {
             rateIsManual = els.customRate.value.trim() !== '';
             rateCurrency = els.currency.value;
+            // 手填的值不再属于任何取数源，汇率注脚必须一起失效
+            rateMeta = null;
+            updateRateSourceDisplay();
         }
         calculate();
         debouncedSave();
@@ -158,6 +205,8 @@ function setupEventListeners() {
         // 换币种后旧汇率不再有效（手动值也一样），重新走一次自动获取
         rateIsManual = false;
         rateCurrency = '';
+        rateMeta = null;
+        updateRateSourceDisplay();
         initRates(); 
         calculate();
         saveInputsToCookie();
@@ -258,11 +307,6 @@ function validateNumberInput(el) {
 function initQuoteFields() {
     updateQuotePlaceholders();
     syncQuoteFields();
-}
-
-function parseQuoteValue(value) {
-    if (typeof value !== 'string' || value.trim() === '') return NaN;
-    return parseFloat(value);
 }
 
 function formatMoney(value) {
@@ -481,172 +525,11 @@ function resetGeneratedImage() {
     sharedImageUrl = '';
 }
 
-function formatDateForDisplay(value) {
-    return value ? value.replace(/-/g, '/') : '--/--/--';
-}
-
 function syncDateDisplay(input) {
     const wrapper = input && input.parentElement;
     const display = wrapper && wrapper.querySelector('.date-display-value');
     if (!display) return;
     display.textContent = formatDateForDisplay(input.value);
-}
-
-function prepareDateInputsForExport(node) {
-    const restoreTasks = [];
-    const inputs = node.querySelectorAll('input[type="date"]');
-
-    inputs.forEach((input) => {
-        const wrapper = input.parentElement;
-        if (!wrapper) return;
-        const display = wrapper.querySelector('.date-display-value') || document.createElement('span');
-        const hadDisplay = wrapper.contains(display);
-        if (!hadDisplay) {
-            display.className = 'date-display-value text-xs md:text-sm font-medium tabular-nums';
-            wrapper.insertBefore(display, input.nextSibling);
-        }
-        display.classList.add('date-display-export');
-        display.textContent = formatDateForDisplay(input.value);
-        // visibility:hidden 而非 display:none：保留 input 在文档流中的占位高度，
-        // 避免 wrapper 塌陷导致 position:absolute 的 display 层变为 0px 高度。
-        input.style.visibility = 'hidden';
-
-        restoreTasks.push(() => {
-            input.style.visibility = '';
-            display.classList.remove('date-display-export');
-            if (!hadDisplay) display.remove();
-        });
-    });
-
-    return () => {
-        restoreTasks.reverse().forEach((restore) => restore());
-    };
-}
-
-/*
- * html-to-image 序列化时无法可靠保留 -webkit-/-moz-appearance 这类伪元素相关样式，
- * Firefox 截图里 number input 会重新出现上下调节按钮。导出前用 div 替换，导出后还原。
- */
-function prepareNumberInputsForExport(node) {
-    const restoreTasks = [];
-    const inputs = node.querySelectorAll('input[type="number"]');
-
-    inputs.forEach((input) => {
-        const display = document.createElement('div');
-        display.className = input.className;
-        const cs = window.getComputedStyle(input);
-        // 保留输入框的对齐方式（部分 number 框是居中显示的）
-        display.style.display = 'flex';
-        display.style.alignItems = 'center';
-        display.style.justifyContent = cs.textAlign === 'center'
-            ? 'center'
-            : (cs.textAlign === 'right' ? 'flex-end' : 'flex-start');
-        // 保留动态计算的左内边距，防止多字符货币符号（如 NT$）在截图时与数值重叠
-        display.style.paddingLeft = cs.paddingLeft;
-        display.textContent = input.value || input.placeholder || '';
-        input.style.display = 'none';
-        input.parentElement && input.parentElement.insertBefore(display, input);
-
-        restoreTasks.push(() => {
-            input.style.display = '';
-            display.remove();
-        });
-    });
-
-    return () => {
-        restoreTasks.reverse().forEach((restore) => restore());
-    };
-}
-
-/*
- * 用 Canvas 预生成一张卡片投影 PNG 贴到卡片后：html-to-image 渲染的是同一张
- * 位图，不受 Safari 丢弃 box-shadow / 离屏下 filter 不渲染的影响，保证跨端一致。
- */
-function prepareExportShadow(root, mainCard) {
-    const rootRect = root.getBoundingClientRect();
-    const cardRect = mainCard.getBoundingClientRect();
-    const pad = 24;
-    const width = Math.max(1, Math.ceil(cardRect.width) + pad * 2);
-    const height = Math.max(1, Math.ceil(cardRect.height) + pad * 2);
-    const radius = 22;
-    const isDark = document.documentElement.classList.contains('dark');
-    const canvas = document.createElement('canvas');
-    canvas.width = width;
-    canvas.height = height;
-    const ctx = canvas.getContext('2d');
-    ctx.save();
-    ctx.shadowColor = isDark ? 'rgba(0, 0, 0, 0.42)' : 'rgba(15, 23, 42, 0.2)';
-    ctx.shadowBlur = 26;
-    ctx.shadowOffsetY = 8;
-    ctx.fillStyle = isDark ? '#18181e' : '#f7f8fa';
-    const x = pad;
-    const y = pad;
-    const rw = cardRect.width;
-    const rh = cardRect.height;
-    ctx.beginPath();
-    ctx.moveTo(x + radius, y);
-    ctx.arcTo(x + rw, y, x + rw, y + rh, radius);
-    ctx.arcTo(x + rw, y + rh, x, y + rh, radius);
-    ctx.arcTo(x, y + rh, x, y, radius);
-    ctx.arcTo(x, y, x + rw, y, radius);
-    ctx.closePath();
-    ctx.fill();
-    ctx.restore();
-
-    const url = canvas.toDataURL('image/png');
-    const shadow = document.createElement('div');
-    shadow.className = 'export-card-shadow';
-    shadow.style.left = `${cardRect.left - rootRect.left - pad}px`;
-    shadow.style.top = `${cardRect.top - rootRect.top - pad}px`;
-    shadow.style.width = `${width}px`;
-    shadow.style.height = `${height}px`;
-    shadow.style.backgroundImage = `url(${url})`;
-    root.insertBefore(shadow, mainCard);
-    return () => { shadow.remove(); };
-}
-
-function prepareQuoteSectionForExport(mainCard) {
-    const premium = parseQuoteValue(els.premiumInput.value);
-    const shouldHideQuote = !Number.isFinite(premium) || premium === 0;
-    mainCard.classList.toggle('quote-export-empty', shouldHideQuote);
-
-    return () => {
-        mainCard.classList.remove('quote-export-empty');
-    };
-}
-
-function prepareSelectInputsForExport(node) {
-    const restoreTasks = [];
-    const selects = node.querySelectorAll('select');
-
-    selects.forEach((select) => {
-        const selectedValue = select.value;
-        const selectedIndex = select.selectedIndex;
-        const optionSnapshots = Array.from(select.options).map((option) => ({
-            defaultSelected: option.defaultSelected,
-            hasSelectedAttr: option.hasAttribute('selected')
-        }));
-
-        Array.from(select.options).forEach((option) => {
-            const isCurrent = option.value === select.value;
-            option.defaultSelected = isCurrent;
-            option.toggleAttribute('selected', isCurrent);
-        });
-
-        restoreTasks.push(() => {
-            Array.from(select.options).forEach((option, index) => {
-                const snapshot = optionSnapshots[index];
-                option.defaultSelected = snapshot.defaultSelected;
-                option.toggleAttribute('selected', snapshot.hasSelectedAttr);
-            });
-            select.value = selectedValue;
-            if (select.value !== selectedValue) select.selectedIndex = selectedIndex;
-        });
-    });
-
-    return () => {
-        restoreTasks.reverse().forEach((restore) => restore());
-    };
 }
 
 function saveInputsToCookie() {
@@ -662,11 +545,13 @@ function saveInputsToCookie() {
         salePrice: els.salePriceInput.value,
         quoteLastEdited
     };
-    setCookie("vps_inputs", JSON.stringify(data), 0.5);
+    setCookie(INPUTS_KEY, JSON.stringify(data), INPUTS_TTL_HOURS);
+    // 表单一变就把状态同步进 hash：用户随手复制地址栏也是一条可复算链接
+    syncHash();
 }
 
 function loadInputsFromCookie() {
-    const saved = getCookie("vps_inputs");
+    const saved = getCookie(INPUTS_KEY) || getCookie(LEGACY_INPUTS_KEY);
     if (saved) {
         try {
             const data = JSON.parse(saved);
@@ -697,6 +582,139 @@ function loadInputsFromCookie() {
     }
 }
 
+function currentCycleDays() {
+    for (const radio of els.cycles) {
+        if (radio.checked) {
+            const days = parseInt(radio.value, 10);
+            if (Number.isFinite(days) && days > 0) return days;
+        }
+    }
+    return 365;
+}
+
+/*
+ * 可复算链接：状态只写进 hash。
+ * 用 hash 而不是 query，是因为这里装的是价格和日期——query 会进 CDN/服务端访问日志，
+ * hash 不会离开浏览器。
+ */
+function currentHash() {
+    const query = encodeState({
+        currency: els.currency.value,
+        price: els.price.value,
+        // 只带「用户自己钉住」的汇率：自动汇率属于当天行情，让对方按他那天的算更诚实
+        rate: rateIsManual ? els.customRate.value : '',
+        cycleDays: currentCycleDays(),
+        tradeDate: els.tradeDate.value,
+        dueDate: els.dueDate.value,
+        premium: els.premiumInput.value
+    });
+    return query ? `#${query}` : '';
+}
+
+function syncHash() {
+    if (!hashArmed) return;
+    const base = location.pathname + location.search;
+    const next = base + currentHash();
+    if (next === base + location.hash) return;
+    history.replaceState(null, '', next);
+}
+
+// 把链接里的参数覆盖到表单上。只覆盖合法字段，其余保持用户本地留存的值。
+function applyHashState() {
+    const state = parseState(location.hash, {
+        currencies: Object.keys(currencySymbols),
+        cycles: CYCLE_VALUES
+    });
+
+    let currencyChanged = false;
+    if (state.currency && state.currency !== els.currency.value) {
+        els.currency.value = state.currency;
+        currencyChanged = true;
+    }
+    if (state.price !== undefined) els.price.value = String(state.price);
+    if (state.cycleDays !== undefined) {
+        const radio = document.querySelector(`input[name="cycle"][value="${state.cycleDays}"]`);
+        if (radio) radio.checked = true;
+    }
+    if (state.tradeDate) els.tradeDate.value = state.tradeDate;
+    if (state.dueDate) els.dueDate.value = state.dueDate;
+    if (state.premium !== undefined) {
+        els.premiumInput.value = state.premium > 0 ? String(state.premium) : '';
+        quoteLastEdited = 'premium';
+    }
+    // 链接里的汇率视同「手动锁定」：否则会被自动汇率覆盖，复算结果对不上
+    if (state.rate !== undefined) {
+        els.customRate.value = String(state.rate);
+        rateIsManual = true;
+        rateCurrency = els.currency.value;
+    }
+    if (currencyChanged) updateCurrencySymbol();
+}
+
+// 复制文案里的汇率注脚：能自证「哪家、哪天」
+function formatRateMeta(meta) {
+    if (!meta || !meta.source || meta.source === 'CNY') return '';
+    const label = RATE_SOURCE_LABEL[meta.source] || meta.source;
+    return meta.date ? `（${label} · ${meta.date}）` : `（${label}）`;
+}
+
+function updateRateSourceDisplay() {
+    const link = els.rateSourceLink;
+    if (!link) return;
+
+    const source = rateMeta && rateMeta.source;
+    if (!source || source === 'CNY') {
+        link.textContent = '来源';
+        link.title = '人民币无需汇率';
+        link.href = 'https://www.exchangerate-api.com';
+        return;
+    }
+
+    const label = RATE_SOURCE_LABEL[source] || source;
+    const day = rateMeta.date ? rateMeta.date.slice(5) : '';
+    link.textContent = day ? `${label} ${day}` : label;
+    link.title = `${RATE_SOURCE_HOST[source] || source} · ${rateMeta.date || '取数日未知'}`;
+    link.href = source === 'ecb' ? 'https://www.frankfurter.dev/' : 'https://www.exchangerate-api.com';
+}
+
+/*
+ * 按源顺序取汇率，先成功先用：
+ *   1. open.er-api.com：每日更新、覆盖全部币种（含 TWD），日期是 UTC 更新日；
+ *   2. ECB（frankfurter）：欧洲央行工作日参考价，日期是「上一个欧洲工作日」，不含 TWD。
+ * 两家都失败才抛错，错误里带上每一家的原因，方便判断是断网还是币种不支持。
+ */
+async function fetchRate(base) {
+    if (base === 'CNY') {
+        return { rate: 1, date: new Date().toISOString().slice(0, 10), source: 'CNY' };
+    }
+
+    const attempts = [
+        { source: 'er-api', url: API_URL, parse: (json) => rateFromErApi(json, base) },
+        { source: 'ecb', url: RATE_API_ECB(base), parse: (json) => rateFromEcb(json, base) }
+    ];
+
+    const failures = [];
+    for (const attempt of attempts) {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), RATE_FETCH_TIMEOUT_MS);
+        try {
+            const response = await fetch(attempt.url, { signal: controller.signal });
+            if (!response.ok) throw new Error(`HTTP ${response.status}`);
+            const parsed = attempt.parse(await response.json());
+            if (!parsed) throw new Error('该源无此币种报价');
+            return parsed;
+        } catch (error) {
+            const reason = error && error.name === 'AbortError'
+                ? `超时 ${RATE_FETCH_TIMEOUT_MS}ms`
+                : (error && error.message ? error.message : String(error));
+            failures.push(`${attempt.source}: ${reason}`);
+        } finally {
+            clearTimeout(timer);
+        }
+    }
+    throw new Error(failures.join(' / '));
+}
+
 async function initRates() {
     const base = els.currency.value;
 
@@ -708,7 +726,7 @@ async function initRates() {
     }
 
     if (base === 'CNY') {
-        finishRateUpdate(1, base);
+        finishRateUpdate(1, base, { date: new Date().toISOString().slice(0, 10), source: 'CNY' });
         return;
     }
 
@@ -718,7 +736,11 @@ async function initRates() {
     if (cachedData) {
         try {
             const data = JSON.parse(cachedData);
-            finishRateUpdate(data.rate, base);
+            // 旧缓存只有 {rate, time}：按取数时间还原日期，来源按主源补
+            finishRateUpdate(data.rate, base, {
+                date: data.date || (data.time ? new Date(data.time).toISOString().slice(0, 10) : ''),
+                source: data.source || 'er-api'
+            });
         } catch (e) {
             manualRefreshRate(false);
         }
@@ -767,8 +789,7 @@ async function fetchExchangeRate() {
     els.apiRateDisplay.textContent = "刷新中";
 
     try {
-        const response = await fetch(API_URL);
-        const data = await response.json();
+        const result = await fetchRate(base);
 
         // 响应回来时币种已切换：丢弃这个过期结果（新一轮请求已在路上）
         if (els.currency.value !== base) {
@@ -776,21 +797,17 @@ async function fetchExchangeRate() {
             return;
         }
 
-        if (data.result === "success") {
-            const baseInCNY = data.rates && data.rates[base];
-            if (typeof baseInCNY === 'number' && baseInCNY > 0 && Number.isFinite(baseInCNY)) {
-                const rate = 1 / baseInCNY;
-                finishRateUpdate(rate, base);
+        finishRateUpdate(result.rate, base, { date: result.date, source: result.source });
 
-                const cacheData = JSON.stringify({ rate: rate, time: Date.now() });
-                setCookie(`vps_rate_${base}`, cacheData, RATE_CACHE_HOURS);
-                saveInputsToCookie();
-            } else {
-                throw new Error("Invalid rate value");
-            }
-        } else {
-            throw new Error("API Error");
-        }
+        // 缓存连取数日与来源一起存：命中缓存时仍能说清「哪天的汇率」
+        const cacheData = JSON.stringify({
+            rate: result.rate,
+            date: result.date,
+            source: result.source,
+            time: Date.now()
+        });
+        setCookie(`vps_rate_${base}`, cacheData, RATE_CACHE_HOURS);
+        saveInputsToCookie();
     } catch (error) {
         console.error(error);
         els.apiRateDisplay.textContent = "汇率刷新";
@@ -801,6 +818,7 @@ async function fetchExchangeRate() {
             rateCurrency = '';
             apiRate = 0;
             apiRateBase = '';
+            rateMeta = null;
             calculate();
             showToast("获取汇率失败，请手动填写");
         } else {
@@ -809,14 +827,16 @@ async function fetchExchangeRate() {
     }
 }
 
-function finishRateUpdate(rate, base) {
+function finishRateUpdate(rate, base, meta = null) {
     apiRate = rate;
     apiRateBase = base;
+    rateMeta = meta ? { date: meta.date || '', source: meta.source || '' } : null;
     els.customRate.value = rate.toFixed(4);
     rateCurrency = base;
     rateIsManual = false;
     els.apiRateDisplay.textContent = "汇率刷新";
     els.refreshIcon.classList.remove('spin');
+    updateRateSourceDisplay();
     calculate();
 }
 
@@ -937,13 +957,6 @@ function calculate() {
     setFinalValueDisplay(result.valueCNY.toFixed(2));
 
     // 结构化留存：copyResult 只从这里取数
-    let cycleText = "年付";
-    for (const radio of els.cycles) {
-        if (radio.checked) {
-            cycleText = radio.parentElement.innerText.trim();
-            break;
-        }
-    }
     lastCalc = {
         price,
         currency: els.currency.value,
@@ -951,7 +964,10 @@ function calculate() {
         days: result.days,
         valueCNY: result.valueCNY,
         valueOrig: result.valueOrig,
-        cycleText,
+        // 周期文案来自常量表，不再读 DOM 的 innerText：改版式不该改掉复制出去的内容
+        cycleText: cycleLabel(cycleDays),
+        // 汇率取数日与来源：卡片/文案据此自证口径；手动汇率时为 null
+        rateMeta,
         premium: els.premiumInput.value || '0.00',
         salePrice: els.salePriceInput.value || '',
         tradeDate: els.tradeDate.value,
@@ -991,7 +1007,7 @@ function copyResult() {
     const salePrice = c.salePrice || c.valueCNY.toFixed(2);
     const md = `## 🐔 VPS 剩余价值
 - 📅 交易日期：${c.tradeDate}
-- 💹 外币汇率：1 ${c.currency} ≈ ${rateText} CNY
+- 💹 外币汇率：1 ${c.currency} ≈ ${rateText} CNY${formatRateMeta(c.rateMeta)}
 - 💰 续费价格：${c.price} ${c.currency}/${c.cycleText}（约 ${cnyPrice} 元）
 - ⏳ 剩余天数：${c.days}天（${c.dueDate} 到期）
 - 💎 剩余价值：${c.valueCNY.toFixed(2)}元（约 ${c.valueOrig.toFixed(2)} ${c.currency}）
@@ -1036,18 +1052,29 @@ function flashAmountCopyTip() {
     }, 1500);
 }
 
-function flashCopyButton() {
-    const btn = document.getElementById('copyBtn');
+function flashButton(btn, text) {
     if (!btn) return;
     const label = btn.querySelector('span');
     const originalText = label ? label.textContent : '';
     btn.classList.add('btn-copied');
-    if (label) label.textContent = '已复制 ✓';
-    clearTimeout(flashCopyButton._t);
-    flashCopyButton._t = setTimeout(() => {
+    if (label) label.textContent = text;
+    clearTimeout(flashButton._t);
+    flashButton._t = setTimeout(() => {
         btn.classList.remove('btn-copied');
         if (label) label.textContent = originalText;
     }, 1500);
+}
+
+function flashCopyButton() {
+    flashButton(document.getElementById('copyBtn'), '已复制 ✓');
+}
+
+function copyShareLink() {
+    // 先把当前状态落到地址栏，再复制：对方打开即是同一套参数
+    hashArmed = true;
+    syncHash();
+    const url = location.origin + location.pathname + currentHash();
+    copyTextToClipboard(url, () => flashButton(document.getElementById('linkBtn'), '链接已复制 ✓'));
 }
 
 const modal = {
@@ -1085,7 +1112,7 @@ function closeImageModal() {
         modal.loading.classList.remove('hidden');
         modal.img.src = '';
         resetGeneratedImage();
-        els.imgBtn?.focus();
+        document.getElementById('imgBtn')?.focus();
     }, 300);
 }
 
@@ -1120,15 +1147,15 @@ async function generateImage() {
         const mainCard = document.getElementById('mainCard');
         node.classList.add('exporting');
         mainCard.classList.add('exporting');
-        const restoreQuoteSection = prepareQuoteSectionForExport(mainCard);
+        const restoreQuoteSection = prepareQuoteSectionForExport(mainCard, els.premiumInput.value);
         const restoreDateInputs = prepareDateInputsForExport(mainCard);
         const restoreNumberInputs = prepareNumberInputsForExport(mainCard);
         const restoreSelectInputs = prepareSelectInputsForExport(mainCard);
-        const restoreExportShadow = prepareExportShadow(node, mainCard);
 
         try {
             const htmlToImage = await getHtmlToImage();
             const rect = node.getBoundingClientRect();
+            const cardRect = mainCard.getBoundingClientRect();
             const cssWidth = Math.max(1, Math.ceil(rect.width));
             const widthBasedRatio = SHARE_IMAGE_MIN_WIDTH / cssWidth;
             const isLowEndDevice = (typeof navigator !== 'undefined'
@@ -1143,19 +1170,54 @@ async function generateImage() {
             // 会导致导出样式与 Chromium 不一致；这里向上取整为整数，保证跨浏览器一致。
             const rawRatio = Math.max(SHARE_IMAGE_MIN_PIXEL_RATIO, widthBasedRatio);
             const pixelRatio = Math.min(maxRatio, Math.ceil(rawRatio));
-            const canvas = await htmlToImage.toCanvas(node, {
-                width: Math.ceil(rect.width),
-                height: Math.ceil(rect.height),
+            const filter = (element) => {
+                if (!element || !element.id) return true;
+                // toast / 限流提示 / 金额复制提示都浮在结果区上方，不排除会烙进分享图
+                return !['themeToggle', 'btnContainer', 'footerWrap', 'toast', 'rateLimitTip', 'amountCopyTip'].includes(element.id);
+            };
+            const style = { transform: 'scale(1)' };
+
+            // 两层捕获 + 合成：阴影不再交给 DOM 序列化（WebKit 首次导出会丢），改由 Canvas 直接画。
+            // 背景层：卡片 visibility:hidden 保留占位，root 尺寸不变。
+            mainCard.style.visibility = 'hidden';
+            let bgCanvas;
+            try {
+                bgCanvas = await htmlToImage.toCanvas(node, {
+                    width: Math.ceil(rect.width),
+                    height: Math.ceil(rect.height),
+                    pixelRatio,
+                    filter,
+                    style
+                });
+            } finally {
+                mainCard.style.visibility = '';
+            }
+
+            // 卡片层：只抓卡片自身，四周天然透明。
+            const cardCanvas = await htmlToImage.toCanvas(mainCard, {
+                width: Math.ceil(cardRect.width),
+                height: Math.ceil(cardRect.height),
                 pixelRatio,
-                filter: (element) => {
-                    if (!element || !element.id) return true;
-                    // toast / 限流提示 / 金额复制提示都浮在结果区上方，不排除会烙进分享图
-                    return !['themeToggle', 'btnContainer', 'footerWrap', 'toast', 'rateLimitTip', 'amountCopyTip'].includes(element.id);
-                },
-                style: {
-                    transform: 'scale(1)',
-                }
+                filter,
+                style
             });
+
+            const canvas = document.createElement('canvas');
+            canvas.width = bgCanvas.width;
+            canvas.height = bgCanvas.height;
+            const ctx = canvas.getContext('2d');
+            ctx.drawImage(bgCanvas, 0, 0);
+            const cardX = Math.round((cardRect.left - rect.left) * pixelRatio);
+            const cardY = Math.round((cardRect.top - rect.top) * pixelRatio);
+            drawExportShadow(ctx, {
+                x: cardX,
+                y: cardY,
+                width: cardCanvas.width,
+                height: cardCanvas.height,
+                scale: pixelRatio
+            }, document.documentElement.classList.contains('dark'));
+            ctx.drawImage(cardCanvas, cardX, cardY);
+
             const blob = await encodeCardImage(canvas);
             resetGeneratedImage();
             generatedImageUrl = URL.createObjectURL(blob);
@@ -1174,7 +1236,6 @@ async function generateImage() {
             restoreNumberInputs();
             restoreDateInputs();
             restoreQuoteSection();
-            restoreExportShadow();
             mainCard.classList.remove('exporting');
             node.classList.remove('exporting');
         }
@@ -1278,6 +1339,7 @@ function copyImageMarkdown() {
 function bindActionButtons() {
     const map = [
         ['copyBtn', copyResult],
+        ['linkBtn', copyShareLink],
         ['imgBtn', generateImage],
         ['closeImageModalBtn', closeImageModal],
     ];

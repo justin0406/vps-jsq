@@ -799,15 +799,6 @@ html.dark #mainCard.exporting {
     position: relative;
     z-index: 1;
 }
-.export-card-shadow {
-    position: absolute;
-    z-index: 0;
-    pointer-events: none;
-    background-repeat: no-repeat;
-    background-position: center;
-    background-size: 100% 100%;
-}
-
 /*
  * 导出纯色化：html-to-image 不支持 backdrop-filter，半透明玻璃层
  * 会让网格底纹直接透过卡片显脏（浅色左侧 / 深色右侧尤其明显）。
