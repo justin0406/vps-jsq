@@ -1,4 +1,5 @@
 import './style.css';
+import { cycles } from './cycles.js';
 import { computeRemaining } from './calc.js';
 import {
     encodeState,
@@ -140,27 +141,12 @@ window.addEventListener('DOMContentLoaded', () => {
         console.error('init failed', e);
         showToast('初始化失败，请刷新页面重试');
     } finally {
-        hideAppLoader();
+        // 首屏资源已内联：脚本一旦执行到这里，无论成败都解除 inert 并撤掉加载提示，
+        // 页面不会卡在遮罩上；脚本整体没跑起来由 index.html 的 load 兜底提示。
+        document.getElementById('captureRoot')?.removeAttribute('inert');
+        document.getElementById('appLoader')?.remove();
     }
 });
-
-function hideAppLoader() {
-    const loader = document.getElementById('appLoader');
-    if (!loader) return;
-
-    let done = false;
-    const dismiss = () => {
-        if (done) return;
-        done = true;
-        loader.classList.add('is-hidden');
-        window.setTimeout(() => loader.remove(), 180);
-    };
-
-    // 正常路径：等下一帧，避免首帧未绘制就隐藏造成闪白。
-    // 兜底：标签页在后台打开时 requestAnimationFrame 不触发，靠超时保证不卡在转圈。
-    requestAnimationFrame(dismiss);
-    window.setTimeout(dismiss, 400);
-}
 
 function setupEventListeners() {
     const debouncedSave = debounce(saveInputsToCookie, 500);
@@ -195,10 +181,15 @@ function setupEventListeners() {
         saveInputsToCookie();
     }));
     
-    els.cycles.forEach(radio => radio.addEventListener('change', () => {
-        calculate();
-        saveInputsToCookie();
-    }));
+    els.cycles.forEach(radio => {
+        const { light, dark } = cycles[radio.value];
+        radio.nextElementSibling.style.setProperty('--cycle-light', light);
+        radio.nextElementSibling.style.setProperty('--cycle-dark', dark);
+        radio.addEventListener('change', () => {
+            calculate();
+            saveInputsToCookie();
+        });
+    });
 
     els.currency.addEventListener('change', () => {
         updateCurrencySymbol();

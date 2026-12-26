@@ -4,7 +4,7 @@ export default [
     { ignores: ['dist/**', 'node_modules/**'] },
     js.configs.recommended,
     {
-        files: ['src/**/*.js', 'test/**/*.mjs'],
+        files: ['src/**/*.js', 'test/**/*.mjs', 'server.js'],
         languageOptions: {
             ecmaVersion: 2023,
             sourceType: 'module',
