@@ -127,3 +127,55 @@ export function rateFromEcb(json, base) {
     const date = DATE_RE.test(json.date || '') ? json.date : '';
     return { rate: 1 / quoted, date, source: RATE_SOURCE_ECB };
 }
+
+/*
+ * 汇率归属：以 rateCurrency 为唯一真相。
+ * 不属于当前币种（刚切币种、尚未拿到新汇率）时一律返回 0，
+ * 绝不能拿旧币种残留在输入框里的汇率去算新币种金额。
+ */
+export function deriveRate({ currency, rateCurrency, rateIsManual, apiRate, apiRateBase, inputValue }) {
+    if (!currency || rateCurrency !== currency) return 0;
+    const raw = Number(inputValue);
+    const inputRate = Number.isFinite(raw) && raw > 0 ? raw : 0;
+    if (!rateIsManual && apiRateBase === currency && Number(apiRate) > 0) return Number(apiRate);
+    return inputRate;
+}
+
+/*
+ * 复制文案：premium / salePrice 由调用方传入「当前输入框里的值」，
+ * 不再依赖上一次 calculate() 时留下的快照（用户只改溢价/总价时不会触发 calculate）。
+ */
+export function withQuoteFields(calc, { premiumRaw = '', saleRaw = '' } = {}) {
+    if (!calc) return null;
+    const premium = String(premiumRaw ?? '').trim();
+    const salePrice = String(saleRaw ?? '').trim();
+    return {
+        ...calc,
+        premium: premium === '' ? '0.00' : premium,
+        salePrice,
+    };
+}
+
+const COPY_SOURCE_LABEL = { 'er-api': 'er-api', ecb: 'ECB' };
+
+export function formatRateMeta(meta) {
+    if (!meta || !meta.source || meta.source === 'CNY') return '';
+    const label = COPY_SOURCE_LABEL[meta.source] || meta.source;
+    return meta.date ? `（${label} · ${meta.date}）` : `（${label}）`;
+}
+
+export function buildCopyMarkdown(calc) {
+    const c = calc || {};
+    const rate = Number(c.rate);
+    // KRW 这类小汇率：4 位小数丢失精度，展示用 6 位有效数字
+    const rateText = rate >= 0.01 ? rate.toFixed(4) : rate.toPrecision(6);
+    const cnyPrice = (c.price * rate).toFixed(2);
+    const salePrice = c.salePrice || c.valueCNY.toFixed(2);
+    return `## 🐔 VPS 剩余价值
+- 📅 交易日期：${c.tradeDate}
+- 💹 外币汇率：1 ${c.currency} ≈ ${rateText} CNY${formatRateMeta(c.rateMeta)}
+- 💰 续费价格：${c.price} ${c.currency}/${c.cycleText}（约 ${cnyPrice} 元）
+- ⏳ 剩余天数：${c.days}天（${c.dueDate} 到期）
+- 💎 剩余价值：${c.valueCNY.toFixed(2)}元（约 ${c.valueOrig.toFixed(2)} ${c.currency}）
+- 🧾 溢价 / 总价：${c.premium}元 / ${salePrice}元`;
+}

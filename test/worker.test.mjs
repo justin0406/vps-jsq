@@ -24,11 +24,24 @@ function makeEnv({ kv = true } = {}) {
     };
 }
 
-function uploadRequest(size = 200 * 1024, { type = 'image/webp', origin = ORIGIN, ip = '1.1.1.1' } = {}) {
+const MAGIC = {
+    'image/webp': [0x52, 0x49, 0x46, 0x46, 0, 0, 0, 0, 0x57, 0x45, 0x42, 0x50], // RIFF....WEBP
+    'image/png': [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A],
+    'image/jpeg': [0xFF, 0xD8, 0xFF, 0xE0],
+};
+
+function makeImageBody(size, type = 'image/webp') {
     const body = new Uint8Array(size);
-    body.set([0x52, 0x49, 0x46, 0x46]); // RIFF
+    const magic = MAGIC[type] || [];
+    body.set(magic.slice(0, size));
+    return body;
+}
+
+function uploadRequest(size = 200 * 1024, { type = 'image/webp', origin = ORIGIN, ip = '1.1.1.1', body = null } = {}) {
+    const headers = { 'content-type': type, origin };
+    if (ip) headers['cf-connecting-ip'] = ip;
     return new Request(ORIGIN + '/api/share', {
-        method: 'POST', body, headers: { 'content-type': type, origin, 'cf-connecting-ip': ip }
+        method: 'POST', body: body || makeImageBody(size, type), headers
     });
 }
 
@@ -54,6 +67,7 @@ test('上传 → 取图：字节一致，长缓存，CORS 放开', async () => {
     // 缓存期与 KV TTL（90 天）对齐：KV 条目过期后边缘缓存不应继续提供副本
     assert.match(got.headers.get('cache-control'), /max-age=7776000,\s*immutable/);
     assert.equal(got.headers.get('access-control-allow-origin'), '*');
+    assert.equal(got.headers.get('x-content-type-options'), 'nosniff');
     assert.equal((await got.arrayBuffer()).byteLength, 200 * 1024);
 });
 
@@ -78,12 +92,14 @@ test('未绑定 KV 时上传返回 503，不炸站点', async () => {
     assert.ok((await res.json()).error);
 });
 
-test('单 IP 每天 10 张上限', async () => {
+test('单 IP 每天 10 张上限（429 带 Retry-After）', async () => {
     const env = makeEnv();
     let last;
     for (let i = 0; i < 11; i++) last = await worker.fetch(uploadRequest(4096, { ip: '9.9.9.9' }), env);
     assert.equal(last.status, 429);
     assert.match((await last.json()).error, /次数/);
+    const retryAfter = Number(last.headers.get('retry-after'));
+    assert.ok(Number.isInteger(retryAfter) && retryAfter > 0 && retryAfter <= 86400, 'Retry-After 应为到 UTC 零点的秒数');
 
     // 换 IP 不受影响（此时全站计数才 10）
     assert.equal((await worker.fetch(uploadRequest(4096, { ip: '2.2.2.2' }), env)).status, 200);
@@ -163,7 +179,9 @@ function chunkedRequest(totalBytes, chunkBytes = 64 * 1024) {
         pull(controller) {
             if (sent >= totalBytes) { controller.close(); return; }
             const n = Math.min(chunkBytes, totalBytes - sent);
-            controller.enqueue(new Uint8Array(n));
+            const chunk = new Uint8Array(n);
+            if (sent === 0) chunk.set(MAGIC['image/webp'].slice(0, Math.min(MAGIC['image/webp'].length, n)));
+            controller.enqueue(chunk);
             sent += n;
         }
     });
@@ -186,3 +204,145 @@ test('chunked 上传（无 content-length）：超限立即 413', async () => {
     assert.equal(ok.status, 200);
     assert.ok((await ok.json()).url);
 });
+
+test('魔数校验：PNG/JPEG/WebP 合法字节放行，伪装字节一律 415', async () => {
+    const env = makeEnv();
+    const png = await worker.fetch(uploadRequest(4096, { type: 'image/png', ip: '3.3.3.1' }), env);
+    assert.equal(png.status, 200);
+    const jpeg = await worker.fetch(uploadRequest(4096, { type: 'image/jpeg', ip: '3.3.3.2' }), env);
+    assert.equal(jpeg.status, 200);
+
+    // HTML/JS 伪装成 image/png
+    const fake = new Uint8Array(4096).fill(0x3C); // '<'
+    const disguised = await worker.fetch(uploadRequest(0, { type: 'image/png', ip: '3.3.3.3', body: fake }), env);
+    assert.equal(disguised.status, 415);
+    assert.match((await disguised.json()).error, /不符/);
+
+    // 声明的类型与魔数不一致（JPEG 字节声明成 webp）
+    const mismatched = await worker.fetch(uploadRequest(0, {
+        type: 'image/webp', ip: '3.3.3.4', body: makeImageBody(4096, 'image/jpeg')
+    }), env);
+    assert.equal(mismatched.status, 415);
+    // 被拒的上传不落库（store 里只有成功的两张图）
+    const imgKeys = [...env.store.keys()].filter((k) => k.startsWith('img:'));
+    assert.equal(imgKeys.length, 2);
+});
+
+test('错误边界：无 body POST 400、非 GET/POST 405+Allow、JSON/404 带 nosniff', async () => {
+    const env = makeEnv();
+
+    const empty = await worker.fetch(new Request(ORIGIN + '/api/share', {
+        method: 'POST',
+        headers: { 'content-type': 'image/webp', origin: ORIGIN, 'cf-connecting-ip': '4.4.4.4' }
+    }), env);
+    assert.equal(empty.status, 400);
+    assert.equal(empty.headers.get('x-content-type-options'), 'nosniff');
+
+    const put = await worker.fetch(new Request(ORIGIN + '/api/share', {
+        method: 'PUT', headers: { origin: ORIGIN }
+    }), env);
+    assert.equal(put.status, 405);
+    assert.equal(put.headers.get('allow'), 'GET, POST');
+
+    const postImg = await worker.fetch(new Request(ORIGIN + '/i/abcd1234', { method: 'POST' }), env);
+    assert.equal(postImg.status, 405);
+    assert.equal(postImg.headers.get('allow'), 'GET, HEAD');
+
+    const health = await worker.fetch(new Request(ORIGIN + '/api/share'), env);
+    assert.equal(health.headers.get('x-content-type-options'), 'nosniff');
+
+    const missing = await worker.fetch(new Request(ORIGIN + '/i/0000000000'), env);
+    assert.equal(missing.status, 404);
+    assert.equal(missing.headers.get('x-content-type-options'), 'nosniff');
+});
+
+test('限流 IP 只认 cf-connecting-ip：伪造 X-Forwarded-For 不能绕过单 IP 限额', async () => {
+    const env = makeEnv();
+    let last;
+    for (let i = 0; i < 11; i++) {
+        const req = new Request(ORIGIN + '/api/share', {
+            method: 'POST',
+            body: makeImageBody(4096),
+            headers: {
+                'content-type': 'image/webp', origin: ORIGIN,
+                'x-forwarded-for': `8.8.8.${i}`
+            }
+        });
+        last = await worker.fetch(req, env);
+    }
+    assert.equal(last.status, 429);
+});
+
+function withEdgeCache(fn) {
+    return async () => {
+        const cacheStore = new Map();
+        const original = globalThis.caches;
+        globalThis.caches = {
+            default: {
+                async match(req) { return cacheStore.get(req.url) || undefined; },
+                async put(req, res) { cacheStore.set(req.url, res); }
+            }
+        };
+        try {
+            await fn(cacheStore);
+        } finally {
+            globalThis.caches = original;
+        }
+    };
+}
+
+test('缓存 key 去 query、HEAD 复用缓存：均不增加 KV 读', withEdgeCache(async (cacheStore) => {
+    const env = makeEnv();
+    const up = await (await worker.fetch(uploadRequest(120 * 1024), env)).json();
+    let kvReads = 0;
+    const realGet = env.SHARE_KV.getWithMetadata.bind(env.SHARE_KV);
+    env.SHARE_KV.getWithMetadata = async (k, t) => { kvReads++; return realGet(k, t); };
+    const waited = [];
+    const ctx = { waitUntil: (p) => waited.push(p) };
+
+    const first = await worker.fetch(new Request(up.url), env, ctx);
+    assert.equal(first.status, 200);
+    await Promise.all(waited);
+    assert.equal(kvReads, 1);
+    assert.ok(cacheStore.has(up.url), '缓存 key 固定为 /i/<id>');
+
+    // 随机 query 不应产生新缓存 key
+    const withQuery = await worker.fetch(new Request(up.url + '?x=rand1'), env, ctx);
+    assert.equal(withQuery.status, 200);
+    assert.equal(kvReads, 1, '带 query 命中同一缓存，不再读 KV');
+
+    // HEAD 与 GET 共用缓存 key，且不返回 body
+    const head = await worker.fetch(new Request(up.url + '?y=2', { method: 'HEAD' }), env, ctx);
+    assert.equal(head.status, 200);
+    assert.equal(head.headers.get('x-share-cache'), 'hit');
+    assert.equal(head.headers.get('x-content-type-options'), 'nosniff');
+    assert.equal(await head.text(), '');
+    assert.equal(kvReads, 1, 'HEAD 命中缓存，不再读 KV');
+    assert.equal(cacheStore.size, 1, '只有一个固定缓存 key');
+}));
+
+test('404 负缓存 60s：重复请求不读取 KV，HEAD 返回空 body', withEdgeCache(async (cacheStore) => {
+    const env = makeEnv();
+    let kvReads = 0;
+    const realGet = env.SHARE_KV.getWithMetadata.bind(env.SHARE_KV);
+    env.SHARE_KV.getWithMetadata = async (k, t) => { kvReads++; return realGet(k, t); };
+    const waited = [];
+    const ctx = { waitUntil: (p) => waited.push(p) };
+    const missingUrl = ORIGIN + '/i/zzzzzzzzzz';
+
+    const first = await worker.fetch(new Request(missingUrl), env, ctx);
+    assert.equal(first.status, 404);
+    await Promise.all(waited);
+    assert.equal(kvReads, 1);
+    assert.ok(cacheStore.has(missingUrl));
+    assert.match(cacheStore.get(missingUrl).headers.get('cache-control'), /max-age=60/);
+
+    const second = await worker.fetch(new Request(missingUrl + '?retry=1'), env, ctx);
+    assert.equal(second.status, 404);
+    assert.equal(second.headers.get('x-share-cache'), 'hit');
+    assert.equal(kvReads, 1, '负缓存命中，不再读 KV');
+
+    const head = await worker.fetch(new Request(missingUrl, { method: 'HEAD' }), env, ctx);
+    assert.equal(head.status, 404);
+    assert.equal(await head.text(), '');
+}));
