@@ -92,19 +92,8 @@ export function parseState(hash, { currencies = [], cycles = [] } = {}) {
     return out;
 }
 
-// 周期文案放在 JS 里：从 DOM 的 innerText 取，改版式就会静默改掉复制出去的内容
-const CYCLE_LABELS = {
-    30: '月付',
-    90: '季付',
-    180: '半年',
-    365: '年付',
-    730: '两年',
-    1095: '三年',
-};
-
-export function cycleLabel(days) {
-    return CYCLE_LABELS[days] || `${days} 天`;
-}
+// 周期文案放在 JS 里（cycles.js 单一来源）：从 DOM 的 innerText 取，改版式就会静默改掉复制出去的内容
+export { cycleLabel } from './cycles.js';
 
 function toIsoDay(value) {
     if (!value) return '';

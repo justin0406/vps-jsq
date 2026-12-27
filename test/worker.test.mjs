@@ -92,23 +92,23 @@ test('未绑定 KV 时上传返回 503，不炸站点', async () => {
     assert.ok((await res.json()).error);
 });
 
-test('单 IP 每天 10 张上限（429 带 Retry-After）', async () => {
+test('单 IP 每天 4 张上限（429 带 Retry-After）', async () => {
     const env = makeEnv();
     let last;
-    for (let i = 0; i < 11; i++) last = await worker.fetch(uploadRequest(4096, { ip: '9.9.9.9' }), env);
+    for (let i = 0; i < 5; i++) last = await worker.fetch(uploadRequest(4096, { ip: '9.9.9.9' }), env);
     assert.equal(last.status, 429);
     assert.match((await last.json()).error, /次数/);
     const retryAfter = Number(last.headers.get('retry-after'));
     assert.ok(Number.isInteger(retryAfter) && retryAfter > 0 && retryAfter <= 86400, 'Retry-After 应为到 UTC 零点的秒数');
 
-    // 换 IP 不受影响（此时全站计数才 10）
+    // 换 IP 不受影响（此时全站计数才 4）
     assert.equal((await worker.fetch(uploadRequest(4096, { ip: '2.2.2.2' }), env)).status, 200);
 });
 
-test('全站每天 20 张上限（换 IP 也挡得住）', async () => {
+test('全站每天 12 张上限（换 IP 也挡得住）', async () => {
     const env = makeEnv();
     let last;
-    for (let i = 0; i < 21; i++) {
+    for (let i = 0; i < 13; i++) {
         last = await worker.fetch(uploadRequest(4096, { ip: `10.0.0.${i}` }), env);
     }
     assert.equal(last.status, 429);
@@ -116,12 +116,12 @@ test('全站每天 20 张上限（换 IP 也挡得住）', async () => {
 });
 
 test('存储预算：最坏情况也不超过免费 1GB', async () => {
-    // 日上限 20 × 保留 90 天 × 单图上限 512KB ≈ 900MB
-    const hardCap = 20 * 90 * 512 * 1024;
+    // 日上限 12 × 保留 90 天 × 单图上限 512KB ≈ 540MB（下调上限给并发漏计数留余量）
+    const hardCap = 12 * 90 * 512 * 1024;
     assert.ok(hardCap < 1024 * 1024 * 1024, '硬上限应低于 1GB：' + (hardCap / 1048576).toFixed(0) + 'MB');
 
-    // 正常体积（120KB）下 90 天满额只有 ~215MB
-    const normal = 20 * 90 * 120 * 1024;
+    // 正常体积（120KB）下 90 天满额只有 ~126MB
+    const normal = 12 * 90 * 120 * 1024;
     assert.ok(normal < 300 * 1024 * 1024);
 
     // 超过 512KB 的图必须被拒
@@ -320,6 +320,78 @@ test('缓存 key 去 query、HEAD 复用缓存：均不增加 KV 读', withEdgeC
     assert.equal(kvReads, 1, 'HEAD 命中缓存，不再读 KV');
     assert.equal(cacheStore.size, 1, '只有一个固定缓存 key');
 }));
+
+test('并发写入失败：KV 写额度耗尽时返回 503（带 Retry-After），不冒成 500、不留孤儿图', async () => {
+    const env = makeEnv();
+    // 模拟并发抢占/免费档写额度耗尽：计数键只允许写 3 次，其余写失败
+    const realPut = env.SHARE_KV.put.bind(env.SHARE_KV);
+    let counterWrites = 0;
+    env.SHARE_KV.put = async (k, v, o) => {
+        if (k.startsWith('rl:day:')) {
+            if (counterWrites >= 3) throw new Error('KV write limit exceeded');
+            counterWrites++;
+        }
+        return realPut(k, v, o);
+    };
+
+    const results = await Promise.all(
+        Array.from({ length: 8 }, () => worker.fetch(uploadRequest(4096, { ip: '7.7.7.7' }), env))
+    );
+    const statuses = results.map((r) => r.status);
+    for (const s of statuses) {
+        assert.ok([200, 429, 503].includes(s), '并发下只允许 200/429/503，实际 ' + s);
+    }
+    const okCount = statuses.filter((s) => s === 200).length;
+    const busy = results.filter((r) => r.status === 503);
+    assert.equal(okCount, 3);
+    assert.equal(busy.length, 5);
+    for (const r of busy) {
+        assert.match(r.headers.get('retry-after'), /^\d+$/);
+        assert.equal(r.headers.get('x-content-type-options'), 'nosniff');
+        assert.match((await r.json()).error, /稍后再试/);
+    }
+    // 计数写失败时不落图：不存在未计数的孤儿对象
+    const imgKeys = [...env.store.keys()].filter((k) => k.startsWith('img:'));
+    assert.equal(imgKeys.length, okCount);
+});
+
+test('并发上传（Promise.all）：状态收敛在 200/429/503，计数 JSON 损坏按空计数处理不 500', async () => {
+    const env = makeEnv();
+    // 给 KV 读写加一次异步让出，尽量让多个请求交错读到同一份旧计数
+    const realGet = env.SHARE_KV.get.bind(env.SHARE_KV);
+    const realPut = env.SHARE_KV.put.bind(env.SHARE_KV);
+    env.SHARE_KV.get = async (k) => { await Promise.resolve(); return realGet(k); };
+    env.SHARE_KV.put = async (k, v, o) => { await Promise.resolve(); return realPut(k, v, o); };
+
+    const results = await Promise.all(
+        Array.from({ length: 20 }, () => worker.fetch(uploadRequest(4096, { ip: '6.6.6.6' }), env))
+    );
+    for (const r of results) {
+        assert.ok([200, 429, 503].includes(r.status), '并发下不应出现 500，实际 ' + r.status);
+        if (r.status === 200) assert.match((await r.json()).url, /\/i\/[0-9a-z]{10}$/);
+    }
+    const okCount = results.filter((r) => r.status === 200).length;
+    // 至少放行单 IP 上限 4 张；交错读到旧计数时可能多于 4 张（KV 非原子，靠下调上限 + WAF 兜底）
+    assert.ok(okCount >= 4);
+    // 落图数 = 成功响应数（每个 200 恰好一张图）
+    assert.equal([...env.store.keys()].filter((k) => k.startsWith('img:')).length, okCount);
+
+    // 全站额度已满时并发请求一致 429，且不再写 KV
+    const dayKey = `rl:day:${new Date().toISOString().slice(0, 10)}`;
+    env.store.set(dayKey, { value: JSON.stringify({ total: 12, ips: {} }) });
+    const blocked = await Promise.all(
+        Array.from({ length: 6 }, (_, i) => worker.fetch(uploadRequest(4096, { ip: `11.0.0.${i}` }), env))
+    );
+    for (const r of blocked) {
+        assert.equal(r.status, 429);
+        assert.match(await r.text(), /额度/);
+    }
+    // 计数 JSON 损坏：按空计数处理，不 500
+    const env2 = makeEnv();
+    env2.store.set(dayKey, { value: '{broken' });
+    const recovered = await worker.fetch(uploadRequest(4096, { ip: '12.0.0.1' }), env2);
+    assert.equal(recovered.status, 200);
+});
 
 test('404 负缓存 60s：重复请求不读取 KV，HEAD 返回空 body', withEdgeCache(async (cacheStore) => {
     const env = makeEnv();

@@ -96,16 +96,52 @@ export function prepareNumberInputsForExport(node) {
  * 阴影由 Canvas 2D 的 shadowBlur 直接产生，不经过任何序列化，跨引擎确定。
  *
  * rect 用输出 canvas 的像素坐标（已乘 pixelRatio），blur/offset/radius 同样按比例放大。
+ * 圆角/模糊/偏移/颜色/填充色全部来自 #mainCard 的 CSS 变量与计算样式
+ * （style.css 中 --export-shadow-*）：改卡片样式时导出图自动联动，不再两处硬编码。
  */
-export function drawExportShadow(ctx, rect, isDark) {
+const SHADOW_DEFAULTS = {
+    radius: 20,
+    blur: 26,
+    offsetY: 8,
+    color: 'rgba(15, 23, 42, 0.2)',
+    fill: '#f7f8fa',
+};
+
+export function readExportShadowOptions(el) {
+    const cs = window.getComputedStyle(el);
+    const readPx = (name) => {
+        const v = parseFloat(cs.getPropertyValue(name));
+        return Number.isFinite(v) ? v : NaN;
+    };
+    const computedRadius = parseFloat(cs.borderTopLeftRadius);
+    const radius = Number.isFinite(computedRadius) ? computedRadius : readPx('--export-shadow-radius');
+    const blur = readPx('--export-shadow-blur');
+    const offsetY = readPx('--export-shadow-offset-y');
+    const color = cs.getPropertyValue('--export-shadow-color').trim();
+    const fill = cs.getPropertyValue('--export-shadow-fill').trim();
+    return {
+        radius: Number.isFinite(radius) ? radius : SHADOW_DEFAULTS.radius,
+        blur: Number.isFinite(blur) ? blur : SHADOW_DEFAULTS.blur,
+        offsetY: Number.isFinite(offsetY) ? offsetY : SHADOW_DEFAULTS.offsetY,
+        color: color || SHADOW_DEFAULTS.color,
+        fill: fill || SHADOW_DEFAULTS.fill,
+    };
+}
+
+export function drawExportShadow(ctx, rect, options = {}) {
     const { x, y, width: rw, height: rh, scale } = rect;
-    const radius = 22 * scale;
+    const radiusPx = Number.isFinite(options.radius) ? options.radius : SHADOW_DEFAULTS.radius;
+    const blurPx = Number.isFinite(options.blur) ? options.blur : SHADOW_DEFAULTS.blur;
+    const offsetYPx = Number.isFinite(options.offsetY) ? options.offsetY : SHADOW_DEFAULTS.offsetY;
+    const color = options.color || SHADOW_DEFAULTS.color;
+    const fill = options.fill || SHADOW_DEFAULTS.fill;
+    const radius = Math.min(Math.max(radiusPx, 0), rw / 2, rh / 2) * scale;
     ctx.save();
-    ctx.shadowColor = isDark ? 'rgba(0, 0, 0, 0.42)' : 'rgba(15, 23, 42, 0.2)';
-    ctx.shadowBlur = 26 * scale;
-    ctx.shadowOffsetY = 8 * scale;
+    ctx.shadowColor = color;
+    ctx.shadowBlur = blurPx * scale;
+    ctx.shadowOffsetY = offsetYPx * scale;
     // 填充色只是阴影的形状来源，真正的卡片像素由卡片层盖上去
-    ctx.fillStyle = isDark ? '#18181e' : '#f7f8fa';
+    ctx.fillStyle = fill;
     ctx.beginPath();
     ctx.moveTo(x + radius, y);
     ctx.arcTo(x + rw, y, x + rw, y + rh, radius);

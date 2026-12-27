@@ -1,10 +1,9 @@
 import './style.css';
-import { cycles } from './cycles.js';
+import { cycles, CYCLE_VALUES, cycleLabel } from './cycles.js';
 import { computeRemaining } from './calc.js';
 import {
     encodeState,
     parseState,
-    cycleLabel,
     rateFromErApi,
     rateFromEcb,
     deriveRate,
@@ -17,6 +16,7 @@ import {
     prepareDateInputsForExport,
     prepareNumberInputsForExport,
     drawExportShadow,
+    readExportShadowOptions,
     prepareQuoteSectionForExport,
     prepareSelectInputsForExport,
 } from './export-patches.js';
@@ -60,7 +60,6 @@ const RATE_SOURCE_HOST = {
     ecb: 'api.frankfurter.dev',
 };
 const RATE_FETCH_TIMEOUT_MS = 8000;
-const CYCLE_VALUES = [30, 90, 180, 365, 730, 1095];
 
 let htmlToImageModulePromise = null;
 let generatedImageUrl = '';
@@ -341,6 +340,11 @@ function updateQuotePlaceholders() {
     els.salePriceInput.placeholder = formatMoney(remainingValueCNY) || '0.00';
 }
 
+// 有 diff 才写输入框：每次输入都会重算并联动报价，无变化时回写会打断光标/选中
+function setInputValue(el, next) {
+    if (el.value !== next) el.value = next;
+}
+
 function syncQuoteFields(options = {}) {
     const { formatActive = false } = options;
     const premiumRaw = els.premiumInput.value.trim();
@@ -353,12 +357,12 @@ function syncQuoteFields(options = {}) {
 
         if (Number.isFinite(salePrice)) {
             const premium = salePrice - remainingValueCNY;
-            els.premiumInput.value = formatMoney(premium);
-            if (formatActive) els.salePriceInput.value = formatMoney(salePrice);
+            setInputValue(els.premiumInput, formatMoney(premium));
+            if (formatActive) setInputValue(els.salePriceInput, formatMoney(salePrice));
             updatePremiumTone(premium);
             updateSaleTone(false);
         } else {
-            els.premiumInput.value = '';
+            setInputValue(els.premiumInput, '');
             updatePremiumTone(NaN);
             updateSaleTone(true);
         }
@@ -369,19 +373,19 @@ function syncQuoteFields(options = {}) {
 
     if (Number.isFinite(premium)) {
         if (premiumRaw === '') {
-            els.salePriceInput.value = '';
+            setInputValue(els.salePriceInput, '');
             updatePremiumTone(0);
             updateSaleTone(true);
             return;
         }
 
         const salePrice = remainingValueCNY + premium;
-        els.salePriceInput.value = formatMoney(salePrice);
-        if (formatActive) els.premiumInput.value = formatMoney(premium);
+        setInputValue(els.salePriceInput, formatMoney(salePrice));
+        if (formatActive) setInputValue(els.premiumInput, formatMoney(premium));
         updatePremiumTone(premium);
         updateSaleTone(premiumRaw === '' || premium === 0);
     } else {
-        els.salePriceInput.value = '';
+        setInputValue(els.salePriceInput, '');
         updatePremiumTone(NaN);
         updateSaleTone(true);
     }
@@ -671,6 +675,12 @@ function applyHashState() {
     if (state.dueDate) els.dueDate.value = state.dueDate;
     if (state.premium !== undefined) {
         els.premiumInput.value = state.premium > 0 ? String(state.premium) : '';
+        quoteLastEdited = 'premium';
+    } else if (state.price !== undefined) {
+        // 链接带价格但没带溢价：发送方溢价为空，清掉本地残留的溢价/总价，
+        // 否则 initQuoteFields → syncQuoteFields 会拿本地旧总价反推出与发送方不一致的溢价
+        els.premiumInput.value = '';
+        els.salePriceInput.value = '';
         quoteLastEdited = 'premium';
     }
     // 链接里的汇率视同「手动锁定」：否则会被自动汇率覆盖，复算结果对不上
@@ -1136,6 +1146,9 @@ function openImageModal() {
     // 焦点进对话框：读屏/键盘用户不会停留在背景内容上
     modal.close?.focus();
     document.addEventListener('keydown', trapModalFocus);
+    // 分享能力探测延迟到真正打开图片预览时（一次会话只探一次）：
+    // 静态/Node 托管不会在每次页面加载都多打一次无效的 /api/share
+    initShareSupport();
 }
 
 function closeImageModal() {
@@ -1269,7 +1282,7 @@ function generateImage() {
                 width: cardCanvas.width,
                 height: cardCanvas.height,
                 scale: pixelRatio
-            }, document.documentElement.classList.contains('dark'));
+            }, readExportShadowOptions(mainCard));
             ctx.drawImage(cardCanvas, cardX, cardY);
 
             const blob = await encodeCardImage(canvas);
@@ -1298,19 +1311,28 @@ function generateImage() {
 }
 
 /*
- * 分享图服务：/api/share 由 Worker 提供（KV 存储，1 年过期）。
+ * 分享图服务：/api/share 由 Worker 提供（KV 存储，90 天过期）。
  * 未配置 KV 时健康检查返回 ok:false，按钮保持隐藏，页面其它功能不受影响。
+ * 每次页面加载只探一次（延迟到首次打开图片预览），非 Worker 托管不再反复无效探测。
  */
-async function initShareSupport() {
+let shareSupportPromise = null;
+function initShareSupport() {
+    if (shareSupportPromise) return shareSupportPromise;
     const buttons = [els.copyLinkBtn, els.copyMdBtn].filter(Boolean);
-    if (!buttons.length) return;
-    try {
-        const res = await fetch('/api/share', { headers: { accept: 'application/json' } });
-        const data = await res.json();
-        if (data && data.ok) buttons.forEach((btn) => btn.classList.remove('hidden'));
-    } catch (_) {
-        // 本地 vite dev 或后端未部署：静默隐藏
-    }
+    if (!buttons.length) return Promise.resolve();
+    shareSupportPromise = (async () => {
+        try {
+            const res = await fetch('/api/share', { headers: { accept: 'application/json' } });
+            // 静态托管 / Node 回退可能返回 200 + text/html（index.html 或 404 页）：先看 Content-Type
+            const contentType = res.headers.get('content-type') || '';
+            if (!res.ok || !contentType.includes('application/json')) return;
+            const data = await res.json();
+            if (data && data.ok) buttons.forEach((btn) => btn.classList.remove('hidden'));
+        } catch (_) {
+            // 本地 vite dev 或后端未部署：静默隐藏
+        }
+    })();
+    return shareSupportPromise;
 }
 
 // 上传当前图片并返回直链；已上传过则直接复用
@@ -1372,7 +1394,8 @@ async function copyShareContent(btn, buildText, doneText) {
     } catch (e) {
         console.error('share failed', e);
         const reason = e && e.message ? String(e.message) : '上传失败';
-        flashShareButton(btn, reason.length > 16 ? reason.slice(0, 16) : reason);
+        // 失败原因完整走 toast，不再截断塞进按钮文字；按钮文案由 finally 恢复
+        showToast(reason);
     } finally {
         setShareButtonsBusy(false);
         if (label && label.textContent === '上传中…') {
@@ -1405,7 +1428,6 @@ function bindActionButtons() {
 
     if (els.copyLinkBtn) els.copyLinkBtn.addEventListener('click', shareGeneratedImage);
     if (els.copyMdBtn) els.copyMdBtn.addEventListener('click', copyImageMarkdown);
-    if (els.copyLinkBtn || els.copyMdBtn) initShareSupport();
 
     // 鼠标悬停 / 键盘聚焦时预热 html-to-image，点击瞬间减少等待。仅触发一次。
     const imgBtn = document.getElementById('imgBtn');
