@@ -295,7 +295,14 @@ html.dark body {
 
 /* 主卡片：磨砂玻璃 */
 #mainCard {
-    border-radius: 20px;
+    /* 导出阴影参数（export-patches.js 的 readExportShadowOptions 从计算样式读取）：
+       圆角与卡片 border-radius 单一来源，改这里导出图自动联动 */
+    --export-shadow-radius: 20px;
+    --export-shadow-blur: 26px;
+    --export-shadow-offset-y: 8px;
+    --export-shadow-color: rgba(15, 23, 42, 0.2);
+    --export-shadow-fill: #f7f8fa;
+    border-radius: var(--export-shadow-radius);
     -webkit-backdrop-filter: blur(30px) saturate(1.8);
     backdrop-filter: blur(30px) saturate(1.8);
 }
@@ -310,6 +317,8 @@ html:not(.dark) #mainCard {
 }
 
 html.dark #mainCard {
+    --export-shadow-color: rgba(0, 0, 0, 0.42);
+    --export-shadow-fill: #18181e;
     background-color: rgba(34, 34, 42, 0.52);
     border-color: rgba(255, 255, 255, 0.1);
     box-shadow:
@@ -809,7 +818,7 @@ html.dark #mainCard.exporting {
  * （序列化后 overflow 圆角裁剪不可靠，边线会戳出卡片圆角），边界由色差呈现。
  */
 html:not(.dark) #mainCard.exporting {
-    background-color: #f7f8fa;
+    background-color: var(--export-shadow-fill);
 }
 
 html:not(.dark) #mainCard.exporting > section:first-of-type {
@@ -822,7 +831,7 @@ html:not(.dark) #mainCard.exporting #resultCard {
 }
 
 html.dark #mainCard.exporting {
-    background-color: #18181e;
+    background-color: var(--export-shadow-fill);
 }
 
 html.dark #mainCard.exporting > section:first-of-type {

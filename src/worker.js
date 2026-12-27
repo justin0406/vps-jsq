@@ -18,11 +18,14 @@ const MIN_BYTES = 1024;
 // 免费版 KV 只有 1GB，实测分享图 84~120KB，正常用量 90 天约 100~200MB。
 const TTL_SECONDS = 90 * 24 * 60 * 60;
 const ALLOWED_TYPES = new Set(['image/webp', 'image/png', 'image/jpeg']);
-// 单 IP 每天 10 张：正常自己用远超不出，脚本刷的话单 IP 伤害有限
-const RATE_LIMIT_PER_IP_PER_DAY = 10;
-// 全站每天 20 张：兜底闸门。KV 计数是读改写且最终一致，只能算软上限
-// （并发会漏计数），主防护靠单 IP 限额；20 × 90 天 × 512KB ≈ 900MB 落在 1GB 内
-const DAILY_UPLOAD_CAP = 20;
+// 单 IP 每天 4 张（原 10）：正常自己用远超不出，下载留出并发漏计数的余量
+const RATE_LIMIT_PER_IP_PER_DAY = 4;
+// 全站每天 12 张（原 20）：兜底闸门。KV 计数是读改写且最终一致，只能算软上限
+// （并发会漏计数），下调留并发余量；12 × 90 天 × 512KB ≈ 540MB 落在 1GB 内。
+// 平台侧 WAF 速率规则见 README「额度说明」，与代码侧限额互补
+const DAILY_UPLOAD_CAP = 12;
+// 计数/落库写失败（KV 写额度耗尽、服务异常）时 503 的 Retry-After（秒）
+const BUSY_RETRY_AFTER_SECONDS = 60;
 
 const SECURITY_HEADERS = { 'x-content-type-options': 'nosniff' };
 
@@ -68,6 +71,32 @@ function secondsUntilUtcMidnight(now = Date.now()) {
     const next = new Date(now);
     next.setUTCHours(24, 0, 0, 0);
     return Math.max(1, Math.ceil((next.getTime() - now) / 1000));
+}
+
+// KV 写失败（免费档写额度耗尽 / 服务异常）时的 503：不让它冒成 500，并给出重试提示
+function shareServiceBusy() {
+    return json({ ok: false, error: '分享服务暂时不可用，请稍后再试' }, 503, {
+        'retry-after': String(BUSY_RETRY_AFTER_SECONDS)
+    });
+}
+
+// 当日计数合并存成一个 JSON 键（{ total, ips }）：一次读 + 一次写，比 ip/day 双键少一次 KV 写。
+// 结构损坏/旧格式按空计数处理，不因脏数据 500
+function parseDailyCounters(raw) {
+    const empty = { total: 0, ips: {} };
+    if (!raw) return empty;
+    let data;
+    try { data = JSON.parse(raw); } catch (_) { return empty; }
+    if (!data || typeof data !== 'object' || Array.isArray(data)) return empty;
+    const total = Math.max(0, Math.floor(Number(data.total) || 0));
+    const ips = {};
+    if (data.ips && typeof data.ips === 'object' && !Array.isArray(data.ips)) {
+        for (const [key, value] of Object.entries(data.ips)) {
+            const n = Math.floor(Number(value));
+            if (Number.isFinite(n) && n > 0) ips[key] = n;
+        }
+    }
+    return { total, ips };
 }
 
 // 10 位 base36 id：约 51 bit 熵，碰撞概率可忽略，URL 也短
@@ -138,38 +167,52 @@ async function handleUpload(request, env, url) {
         return json({ ok: false, error: '图片内容与声明的类型不符' }, 415);
     }
 
-    // 两道限额：单 IP 每天 10 张 + 全站每天 20 张，防止被脚本刷爆免费额度
+    // 两道限额：单 IP 每天 4 张 + 全站每天 12 张，防止被脚本刷爆免费额度
     const day = new Date().toISOString().slice(0, 10);
-    const ipKey = `rl:ip:${day}:${clientIp(request)}`;
+    const ip = clientIp(request);
     const dayKey = `rl:day:${day}`;
-    const [ipUsedRaw, dayUsedRaw] = await Promise.all([
-        env.SHARE_KV.get(ipKey),
-        env.SHARE_KV.get(dayKey)
-    ]);
-    const ipUsed = Number(ipUsedRaw) || 0;
-    const dayUsed = Number(dayUsedRaw) || 0;
+    let dayRaw = null;
+    try {
+        dayRaw = await env.SHARE_KV.get(dayKey);
+    } catch (_) {
+        return shareServiceBusy();
+    }
+    const counters = parseDailyCounters(dayRaw);
+    const ipUsed = counters.ips[ip] || 0;
 
     if (ipUsed >= RATE_LIMIT_PER_IP_PER_DAY) {
         return json({ ok: false, error: '今天的分享次数已用完' }, 429, {
             'retry-after': String(secondsUntilUtcMidnight())
         });
     }
-    if (dayUsed >= DAILY_UPLOAD_CAP) {
+    if (counters.total >= DAILY_UPLOAD_CAP) {
         return json({ ok: false, error: '本站今天的分享额度已用完，明天再来' }, 429, {
             'retry-after': String(secondsUntilUtcMidnight())
         });
     }
 
-    const id = makeId();
-    await env.SHARE_KV.put(`img:${id}`, buf, {
-        expirationTtl: TTL_SECONDS,
-        metadata: { type: sniffed, size: buf.byteLength, ts: Date.now() }
-    });
+    // 先记账再落图（fail-closed）：计数写失败直接 503，不产生「图已存但未计数」的孤儿对象；
+    // 计数成功但落图失败最多多占 1 个配额。KV 读改写非原子，并发漏计数由下调后的上限 + WAF 规则兜底
     const counterTtl = 2 * 24 * 60 * 60;
-    await Promise.all([
-        env.SHARE_KV.put(ipKey, String(ipUsed + 1), { expirationTtl: counterTtl }),
-        env.SHARE_KV.put(dayKey, String(dayUsed + 1), { expirationTtl: counterTtl })
-    ]);
+    const nextCounters = {
+        total: counters.total + 1,
+        ips: { ...counters.ips, [ip]: ipUsed + 1 }
+    };
+    try {
+        await env.SHARE_KV.put(dayKey, JSON.stringify(nextCounters), { expirationTtl: counterTtl });
+    } catch (_) {
+        return shareServiceBusy();
+    }
+
+    const id = makeId();
+    try {
+        await env.SHARE_KV.put(`img:${id}`, buf, {
+            expirationTtl: TTL_SECONDS,
+            metadata: { type: sniffed, size: buf.byteLength, ts: Date.now() }
+        });
+    } catch (_) {
+        return shareServiceBusy();
+    }
 
     return json({ ok: true, url: `${url.origin}/i/${id}` });
 }

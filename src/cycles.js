@@ -7,3 +7,10 @@ export const cycles = {
     730:  { name: '两年', light: '#be326b', dark: '#fb8eb7' },
     1095: { name: '三年', light: '#4d7c0f', dark: '#a3d85d' },
 };
+
+// 周期枚举与中文文案的唯一来源：state.js / main.js 都从这里派生，新增周期只改这一处
+export const CYCLE_VALUES = Object.keys(cycles).map(Number);
+
+export function cycleLabel(days) {
+    return cycles[days]?.name || `${days} 天`;
+}
