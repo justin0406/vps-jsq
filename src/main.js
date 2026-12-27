@@ -4,15 +4,15 @@ import { computeRemaining } from './calc.js';
 import {
     encodeState,
     parseState,
-    rateFromErApi,
-    rateFromEcb,
     deriveRate,
     withQuoteFields,
     buildCopyMarkdown,
 } from './state.js';
+import { fetchRate, RATE_CACHE_HOURS, MANUAL_REFRESH_LIMIT, RATE_SOURCE_LABEL, RATE_SOURCE_HOST } from './rates.js';
+import { formatMoney, deriveQuoteValues } from './quote.js';
+import { encodeCardImage, computeExportPixelRatio } from './export.js';
 import {
     formatDateForDisplay,
-    parseQuoteValue,
     prepareDateInputsForExport,
     prepareNumberInputsForExport,
     drawExportShadow,
@@ -26,40 +26,13 @@ if (typeof navigator !== 'undefined' && /firefox/i.test(navigator.userAgent)) {
     document.documentElement.classList.add('is-firefox');
 }
 
-const API_URL = 'https://open.er-api.com/v6/latest/CNY';
-// 汇率本地缓存时长（小时）。免费 API 一般每天更新一次，12h 足够。
-const RATE_CACHE_HOURS = 12;
-// 用户手动刷新汇率次数上限（每 RATE_CACHE_HOURS 内）。防止误触刷爆免费 API 配额。
-const MANUAL_REFRESH_LIMIT = 2;
-const SHARE_IMAGE_MIME_TYPE = 'image/webp';
-const SHARE_IMAGE_QUALITY = 0.98;
-// 上传体积上限：与服务端 MAX_BYTES（512KB）对齐，留一点余量
-const SHARE_UPLOAD_MAX_BYTES = 500 * 1024;
 const SHARE_IMAGE_ALT = 'VPS 剩余价值';
-// 导出图片的最低像素比与目标物理宽度。手机端 CSS 宽度通常仅 ~360px，
-// 若固定 pixelRatio=2 输出仅 ~720px 会发糊。这里按卡片实际 CSS 宽度动态
-// 计算 pixelRatio，保证输出至少 SHARE_IMAGE_MIN_WIDTH 物理像素宽。
-const SHARE_IMAGE_MIN_PIXEL_RATIO = 2;
-const SHARE_IMAGE_MAX_PIXEL_RATIO = 4;
-// 低内存设备（deviceMemory <= 4GB 或窄屏）限制 pixelRatio，避免导出时内存峰值过高造成卡顿
-// 股眼几乎看不出 3x 与 4x 的区别
-const SHARE_IMAGE_LOW_END_MAX_PIXEL_RATIO = 3;
-const SHARE_IMAGE_MIN_WIDTH = 1440;
 
 // 输入留存 30 天。此前是 0.5 小时：隔天回来价格/日期/汇率全空，等于每次重新录入。
 // 键升到 v2 是为了不把旧结构（没有 rateMeta 等字段）带进来；旧键仍读一次做迁移。
 const INPUTS_KEY = 'vps_inputs_v2';
 const LEGACY_INPUTS_KEY = 'vps_inputs';
 const INPUTS_TTL_HOURS = 30 * 24;
-
-// 汇率源：主源覆盖全部币种（含 TWD）；ECB 作备份，日期是「上一个欧洲工作日」且不含 TWD。
-const RATE_API_ECB = (base) => `https://api.frankfurter.dev/v1/latest?base=CNY&symbols=${base}`;
-const RATE_SOURCE_LABEL = { 'er-api': 'er-api', ecb: 'ECB' };
-const RATE_SOURCE_HOST = {
-    'er-api': 'open.er-api.com',
-    ecb: 'api.frankfurter.dev',
-};
-const RATE_FETCH_TIMEOUT_MS = 8000;
 
 let htmlToImageModulePromise = null;
 let generatedImageUrl = '';
@@ -315,10 +288,6 @@ function initQuoteFields() {
     syncQuoteFields();
 }
 
-function formatMoney(value) {
-    return Number.isFinite(value) ? value.toFixed(2) : '';
-}
-
 function updatePremiumTone(value) {
     els.premiumInput.classList.remove('premium-positive', 'premium-negative', 'premium-neutral');
 
@@ -352,43 +321,18 @@ function syncQuoteFields(options = {}) {
 
     updateQuotePlaceholders();
 
-    if (quoteLastEdited === 'sale') {
-        const salePrice = parseQuoteValue(saleRaw);
-
-        if (Number.isFinite(salePrice)) {
-            const premium = salePrice - remainingValueCNY;
-            setInputValue(els.premiumInput, formatMoney(premium));
-            if (formatActive) setInputValue(els.salePriceInput, formatMoney(salePrice));
-            updatePremiumTone(premium);
-            updateSaleTone(false);
-        } else {
-            setInputValue(els.premiumInput, '');
-            updatePremiumTone(NaN);
-            updateSaleTone(true);
-        }
-        return;
-    }
-
-    const premium = premiumRaw === '' ? 0 : parseQuoteValue(els.premiumInput.value);
-
-    if (Number.isFinite(premium)) {
-        if (premiumRaw === '') {
-            setInputValue(els.salePriceInput, '');
-            updatePremiumTone(0);
-            updateSaleTone(true);
-            return;
-        }
-
-        const salePrice = remainingValueCNY + premium;
-        setInputValue(els.salePriceInput, formatMoney(salePrice));
-        if (formatActive) setInputValue(els.premiumInput, formatMoney(premium));
-        updatePremiumTone(premium);
-        updateSaleTone(premiumRaw === '' || premium === 0);
-    } else {
-        setInputValue(els.salePriceInput, '');
-        updatePremiumTone(NaN);
-        updateSaleTone(true);
-    }
+    // 联动计算收敛到 quote.js（纯函数，有单测）；这里只负责写 DOM
+    const next = deriveQuoteValues({
+        quoteLastEdited,
+        remainingValueCNY,
+        premiumRaw,
+        saleRaw,
+        formatActive,
+    });
+    if (next.premiumValue !== undefined) setInputValue(els.premiumInput, next.premiumValue);
+    if (next.saleValue !== undefined) setInputValue(els.salePriceInput, next.saleValue);
+    updatePremiumTone(next.premiumTone);
+    updateSaleTone(next.saleNeutral);
 }
 
 function debounce(func, wait) {
@@ -486,60 +430,6 @@ async function getHtmlToImage() {
     }
 
     return htmlToImageModulePromise;
-}
-
-function canvasToBlob(canvas, type, quality) {
-    return new Promise((resolve, reject) => {
-        canvas.toBlob((blob) => {
-            if (blob) {
-                resolve(blob);
-            } else {
-                reject(new Error(`Canvas export failed: ${type}`));
-            }
-        }, type, quality);
-    });
-}
-
-/*
- * 生成用于展示/保存/上传的图片二进制。
- *
- * 注意：不支持 WebP 编码的浏览器（Safari 的 canvas.toBlob('image/webp')）会
- * 静默返回 PNG —— 一张卡片 PNG 约 1.8MB，既超上传上限也浪费流量。所以这里
- * 逐级降级：WebP → JPEG(0.92/0.85/0.78/0.7) → 缩到 70% 再试，保证结果 ≤ 500KB。
- */
-async function encodeCardImage(canvas) {
-    const limit = SHARE_UPLOAD_MAX_BYTES;
-
-    try {
-        const blob = await canvasToBlob(canvas, SHARE_IMAGE_MIME_TYPE, SHARE_IMAGE_QUALITY);
-        if (blob.type === SHARE_IMAGE_MIME_TYPE && blob.size <= limit) return blob;
-    } catch (_) { /* 落到 JPEG */ }
-
-    for (const quality of [0.92, 0.85, 0.78, 0.7]) {
-        try {
-            const blob = await canvasToBlob(canvas, 'image/jpeg', quality);
-            if (blob.size <= limit) return blob;
-        } catch (_) { /* 继续降 */ }
-    }
-
-    const scaled = document.createElement('canvas');
-    scaled.width = Math.max(1, Math.round(canvas.width * 0.7));
-    scaled.height = Math.max(1, Math.round(canvas.height * 0.7));
-    scaled.getContext('2d').drawImage(canvas, 0, 0, scaled.width, scaled.height);
-
-    for (const quality of [0.85, 0.75]) {
-        try {
-            const blob = await canvasToBlob(scaled, 'image/jpeg', quality);
-            if (blob.size <= limit) return blob;
-        } catch (_) { /* 继续降 */ }
-    }
-
-    // 兜底仍超限：明确报错让用户缩短内容，而不是把超限 blob 交给服务端吃 413
-    const finalBlob = await canvasToBlob(canvas, 'image/jpeg', 0.7);
-    if (finalBlob.size > limit) {
-        throw new Error('内容过长，图片压缩后仍超上限，请缩短金额或备注');
-    }
-    return finalBlob;
 }
 
 function resetGeneratedImage() {
@@ -709,44 +599,6 @@ function updateRateSourceDisplay() {
     link.textContent = day ? `${label} ${day}` : label;
     link.title = `${RATE_SOURCE_HOST[source] || source} · ${rateMeta.date || '取数日未知'}`;
     link.href = source === 'ecb' ? 'https://www.frankfurter.dev/' : 'https://www.exchangerate-api.com';
-}
-
-/*
- * 按源顺序取汇率，先成功先用：
- *   1. open.er-api.com：每日更新、覆盖全部币种（含 TWD），日期是 UTC 更新日；
- *   2. ECB（frankfurter）：欧洲央行工作日参考价，日期是「上一个欧洲工作日」，不含 TWD。
- * 两家都失败才抛错，错误里带上每一家的原因，方便判断是断网还是币种不支持。
- */
-async function fetchRate(base) {
-    if (base === 'CNY') {
-        return { rate: 1, date: new Date().toISOString().slice(0, 10), source: 'CNY' };
-    }
-
-    const attempts = [
-        { source: 'er-api', url: API_URL, parse: (json) => rateFromErApi(json, base) },
-        { source: 'ecb', url: RATE_API_ECB(base), parse: (json) => rateFromEcb(json, base) }
-    ];
-
-    const failures = [];
-    for (const attempt of attempts) {
-        const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), RATE_FETCH_TIMEOUT_MS);
-        try {
-            const response = await fetch(attempt.url, { signal: controller.signal });
-            if (!response.ok) throw new Error(`HTTP ${response.status}`);
-            const parsed = attempt.parse(await response.json());
-            if (!parsed) throw new Error('该源无此币种报价');
-            return parsed;
-        } catch (error) {
-            const reason = error && error.name === 'AbortError'
-                ? `超时 ${RATE_FETCH_TIMEOUT_MS}ms`
-                : (error && error.message ? error.message : String(error));
-            failures.push(`${attempt.source}: ${reason}`);
-        } finally {
-            clearTimeout(timer);
-        }
-    }
-    throw new Error(failures.join(' / '));
 }
 
 async function initRates() {
@@ -1224,19 +1076,11 @@ function generateImage() {
             const rect = node.getBoundingClientRect();
             const cardRect = mainCard.getBoundingClientRect();
             const cssWidth = Math.max(1, Math.ceil(rect.width));
-            const widthBasedRatio = SHARE_IMAGE_MIN_WIDTH / cssWidth;
-            const isLowEndDevice = (typeof navigator !== 'undefined'
-                && typeof navigator.deviceMemory === 'number'
-                && navigator.deviceMemory > 0
-                && navigator.deviceMemory <= 4)
-                || (typeof window !== 'undefined' && window.innerWidth < 400);
-            const maxRatio = isLowEndDevice
-                ? SHARE_IMAGE_LOW_END_MAX_PIXEL_RATIO
-                : SHARE_IMAGE_MAX_PIXEL_RATIO;
-            // WebKit/Safari 对非整数 pixelRatio 的 box-shadow 与网格平铺渲染不准确，
-            // 会导致导出样式与 Chromium 不一致；这里向上取整为整数，保证跨浏览器一致。
-            const rawRatio = Math.max(SHARE_IMAGE_MIN_PIXEL_RATIO, widthBasedRatio);
-            const pixelRatio = Math.min(maxRatio, Math.ceil(rawRatio));
+            const pixelRatio = computeExportPixelRatio({
+                cssWidth,
+                deviceMemory: typeof navigator !== 'undefined' ? navigator.deviceMemory : undefined,
+                innerWidth: typeof window !== 'undefined' ? window.innerWidth : undefined,
+            });
             const filter = (element) => {
                 if (!element || !element.id) return true;
                 // toast / 限流提示 / 金额复制提示都浮在结果区上方，不排除会烙进分享图
