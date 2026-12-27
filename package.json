@@ -10,7 +10,7 @@
     "build": "vite build",
     "preview": "vite preview",
     "lint": "eslint src test server.js",
-    "test": "node --test test/calc.test.mjs test/state.test.mjs test/worker.test.mjs test/export.test.mjs"
+    "test": "node --test test/calc.test.mjs test/state.test.mjs test/worker.test.mjs test/export.test.mjs test/rates.test.mjs test/quote.test.mjs"
   },
   "repository": {
     "type": "git",

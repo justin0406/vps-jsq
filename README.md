@@ -122,5 +122,12 @@ npx wrangler deploy
 
 ---
 
+## 🔀 上游同步
+
+本仓库是 `verkyer/vps-jsq` 的长期 fork，有明确的偏离面（放弃上游 SVG 卡片分享路线、保留 Worker 分享图 + 可复算链接 + 导出补丁模块）。
+偏离清单、分叉现状与合并演练记录见 [UPSTREAM.md](./UPSTREAM.md)；跟上游发版前先读它，不要直接 `git merge`。
+
+---
+
 ## 📝 许可证
 Apache-2.0 License
