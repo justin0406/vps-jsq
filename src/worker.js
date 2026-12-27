@@ -24,14 +24,50 @@ const RATE_LIMIT_PER_IP_PER_DAY = 10;
 // （并发会漏计数），主防护靠单 IP 限额；20 × 90 天 × 512KB ≈ 900MB 落在 1GB 内
 const DAILY_UPLOAD_CAP = 20;
 
-function json(body, status = 200) {
+const SECURITY_HEADERS = { 'x-content-type-options': 'nosniff' };
+
+function json(body, status = 200, extraHeaders = {}) {
     return new Response(JSON.stringify(body), {
         status,
         headers: {
             'content-type': 'application/json; charset=utf-8',
-            'cache-control': 'no-store'
+            'cache-control': 'no-store',
+            ...SECURITY_HEADERS,
+            ...extraHeaders
         }
     });
+}
+
+function notFound() {
+    return new Response('Not Found', {
+        status: 404,
+        headers: { 'cache-control': 'no-store', ...SECURITY_HEADERS }
+    });
+}
+
+// 按魔数判定真实图片类型：只信请求头的 Content-Type 等于让人托管任意字节
+function sniffImageType(buf) {
+    if (buf.length >= 12
+        && buf[0] === 0x52 && buf[1] === 0x49 && buf[2] === 0x46 && buf[3] === 0x46
+        && buf[8] === 0x57 && buf[9] === 0x45 && buf[10] === 0x42 && buf[11] === 0x50) {
+        return 'image/webp';
+    }
+    if (buf.length >= 8
+        && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4E && buf[3] === 0x47
+        && buf[4] === 0x0D && buf[5] === 0x0A && buf[6] === 0x1A && buf[7] === 0x0A) {
+        return 'image/png';
+    }
+    if (buf.length >= 3 && buf[0] === 0xFF && buf[1] === 0xD8 && buf[2] === 0xFF) {
+        return 'image/jpeg';
+    }
+    return null;
+}
+
+// 429 的 Retry-After：到下一个 UTC 零点（日额度重置）的秒数
+function secondsUntilUtcMidnight(now = Date.now()) {
+    const next = new Date(now);
+    next.setUTCHours(24, 0, 0, 0);
+    return Math.max(1, Math.ceil((next.getTime() - now) / 1000));
 }
 
 // 10 位 base36 id：约 51 bit 熵，碰撞概率可忽略，URL 也短
@@ -44,9 +80,8 @@ function makeId() {
 }
 
 function clientIp(request) {
-    return request.headers.get('cf-connecting-ip')
-        || request.headers.get('x-forwarded-for')?.split(',')[0].trim()
-        || 'unknown';
+    // 只信 Cloudflare 写入的 cf-connecting-ip；回退到可被客户端伪造的 XFF 只会让人绕过单 IP 限额
+    return request.headers.get('cf-connecting-ip') || 'unknown';
 }
 
 function sameOrigin(request, url) {
@@ -56,7 +91,10 @@ function sameOrigin(request, url) {
 }
 
 async function handleUpload(request, env, url) {
-    if (request.method !== 'POST') return json({ ok: !!env.SHARE_KV }, 200);
+    if (request.method === 'GET') return json({ ok: !!env.SHARE_KV }, 200);
+    if (request.method !== 'POST') {
+        return json({ ok: false, error: 'method not allowed' }, 405, { allow: 'GET, POST' });
+    }
     if (!env.SHARE_KV) return json({ ok: false, error: '分享服务未配置' }, 503);
     if (!sameOrigin(request, url)) return json({ ok: false, error: 'forbidden' }, 403);
 
@@ -70,6 +108,8 @@ async function handleUpload(request, env, url) {
     // 避免把整个 body 读进内存后才拒绝（Worker 内存上限 128MB）。
     const declared = Number(request.headers.get('content-length') || 0);
     if (declared > MAX_BYTES) return json({ ok: false, error: '图片过大（上限 512KB）' }, 413);
+    // 无 body 的 POST：request.body 为 null，不先拦住会让 getReader() 抛成 500
+    if (!request.body) return json({ ok: false, error: '请求体为空' }, 400);
 
     let size = 0;
     const chunks = [];
@@ -92,6 +132,12 @@ async function handleUpload(request, env, url) {
     }
     if (size < MIN_BYTES) return json({ ok: false, error: '图片为空' }, 400);
 
+    // 魔数校验：声明的类型与实际字节必须一致，落库类型以嗅探结果为准
+    const sniffed = sniffImageType(buf);
+    if (!sniffed || sniffed !== type) {
+        return json({ ok: false, error: '图片内容与声明的类型不符' }, 415);
+    }
+
     // 两道限额：单 IP 每天 10 张 + 全站每天 20 张，防止被脚本刷爆免费额度
     const day = new Date().toISOString().slice(0, 10);
     const ipKey = `rl:ip:${day}:${clientIp(request)}`;
@@ -104,16 +150,20 @@ async function handleUpload(request, env, url) {
     const dayUsed = Number(dayUsedRaw) || 0;
 
     if (ipUsed >= RATE_LIMIT_PER_IP_PER_DAY) {
-        return json({ ok: false, error: '今天的分享次数已用完' }, 429);
+        return json({ ok: false, error: '今天的分享次数已用完' }, 429, {
+            'retry-after': String(secondsUntilUtcMidnight())
+        });
     }
     if (dayUsed >= DAILY_UPLOAD_CAP) {
-        return json({ ok: false, error: '本站今天的分享额度已用完，明天再来' }, 429);
+        return json({ ok: false, error: '本站今天的分享额度已用完，明天再来' }, 429, {
+            'retry-after': String(secondsUntilUtcMidnight())
+        });
     }
 
     const id = makeId();
     await env.SHARE_KV.put(`img:${id}`, buf, {
         expirationTtl: TTL_SECONDS,
-        metadata: { type, size: buf.byteLength, ts: Date.now() }
+        metadata: { type: sniffed, size: buf.byteLength, ts: Date.now() }
     });
     const counterTtl = 2 * 24 * 60 * 60;
     await Promise.all([
@@ -129,13 +179,15 @@ async function handleUpload(request, env, url) {
  * 图片一旦写入就不变，可以放心长缓存 —— 这样即使某个链接被反复访问/转发，
  * KV 读额度也不会被线性消耗（每个边缘节点只读一次）。
  */
-async function handleImage(request, env, ctx, id) {
-    if (!env.SHARE_KV) return new Response('Not Found', { status: 404 });
-    if (!/^[0-9a-z]{4,16}$/.test(id)) return new Response('Not Found', { status: 404 });
+async function handleImage(request, env, ctx, id, origin) {
+    if (!env.SHARE_KV) return notFound();
+    if (!/^[0-9a-z]{4,16}$/.test(id)) return notFound();
 
     const cache = typeof caches !== 'undefined' && caches.default ? caches.default : null;
-    const isGet = request.method === 'GET';
-    const cacheKey = cache && isGet ? new Request(request.url, { method: 'GET' }) : null;
+    const isHead = request.method === 'HEAD';
+    // GET 与 HEAD 共用同一个 GET key，且固定为 /i/<id>（丢掉 query）：
+    // 否则 ?x=随机 或 HEAD 会绕过边缘缓存，每次请求都线性消耗 KV 读额度
+    const cacheKey = cache ? new Request(`${origin}/i/${id}`, { method: 'GET' }) : null;
 
     if (cacheKey) {
         const hit = await cache.match(cacheKey);
@@ -143,27 +195,43 @@ async function handleImage(request, env, ctx, id) {
             // 便于排查：hit 表示这次没读 KV
             const headers = new Headers(hit.headers);
             headers.set('x-share-cache', 'hit');
-            return new Response(hit.body, { status: hit.status, headers });
+            return new Response(isHead ? null : hit.body, { status: hit.status, headers });
         }
     }
 
     const { value, metadata } = await env.SHARE_KV.getWithMetadata(`img:${id}`, 'arrayBuffer');
-    if (!value) return new Response('Not Found', { status: 404 });
-
-    const res = new Response(value, {
-        headers: {
-            'content-type': metadata?.type || 'image/webp',
-            // 缓存期与 KV TTL 对齐：KV 条目 90 天过期后，边缘缓存不应继续
-            // 提供超过 TTL 的副本（此前 max-age=31536000 会让「90 天后消失」失效）
-            'cache-control': `public, max-age=${TTL_SECONDS}, immutable`,
-            'access-control-allow-origin': '*',
-            'x-share-cache': 'miss'
+    if (!value) {
+        // 404 负缓存 60s：不存在的 id 被刷也不反复读 KV
+        const miss = new Response('Not Found', {
+            status: 404,
+            headers: {
+                'cache-control': 'public, max-age=60',
+                ...SECURITY_HEADERS
+            }
+        });
+        if (cacheKey && ctx && typeof ctx.waitUntil === 'function') {
+            ctx.waitUntil(cache.put(cacheKey, miss.clone()));
         }
-    });
+        return isHead ? new Response(null, { status: 404, headers: miss.headers }) : miss;
+    }
+
+    const headers = {
+        'content-type': metadata?.type || 'image/webp',
+        // 缓存期与 KV TTL 对齐：KV 条目 90 天过期后，边缘缓存不应继续
+        // 提供超过 TTL 的副本（此前 max-age=31536000 会让「90 天后消失」失效）
+        'cache-control': `public, max-age=${TTL_SECONDS}, immutable`,
+        'access-control-allow-origin': '*',
+        'content-disposition': 'inline',
+        'x-share-cache': 'miss',
+        ...SECURITY_HEADERS
+    };
+    const res = new Response(value, { headers });
 
     if (cacheKey && ctx && typeof ctx.waitUntil === 'function') {
         ctx.waitUntil(cache.put(cacheKey, res.clone()));
     }
+    // HEAD 复用缓存/回源结果但不返回 body
+    if (isHead) return new Response(null, { status: 200, headers: res.headers });
 
     return res;
 }
@@ -178,9 +246,12 @@ export default {
             }
             if (url.pathname.startsWith('/i/')) {
                 if (request.method !== 'GET' && request.method !== 'HEAD') {
-                    return new Response('Method Not Allowed', { status: 405 });
+                    return new Response('Method Not Allowed', {
+                        status: 405,
+                        headers: { allow: 'GET, HEAD', ...SECURITY_HEADERS }
+                    });
                 }
-                return await handleImage(request, env, ctx, url.pathname.slice(3));
+                return await handleImage(request, env, ctx, url.pathname.slice(3), url.origin);
             }
             return await env.ASSETS.fetch(request);
         } catch (e) {
